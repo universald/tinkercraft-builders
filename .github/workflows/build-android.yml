@@ -21,6 +21,9 @@ on:
       apk_sha256:
         description: "SHA-256 of the built unsigned APK"
         value: ${{ jobs.build-and-sign.outputs.apk_sha256 }}
+      firmware_sha256:
+        description: "SHA-256 of any attested ESP32 firmware binary"
+        value: ${{ jobs.build-and-sign.outputs.firmware_sha256 }}
       commit_sha:
         description: "Exact caller commit SHA built"
         value: ${{ jobs.build-and-sign.outputs.commit_sha }}
@@ -42,6 +45,7 @@ jobs:
       id-token: write
     outputs:
       apk_sha256: ${{ steps.locate.outputs.apk_sha256 }}
+      firmware_sha256: ${{ steps.locate.outputs.firmware_sha256 }}
       commit_sha: ${{ steps.locate.outputs.commit_sha }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       signed_apk_sha256: ${{ steps.sign.outputs.signed_apk_sha256 }}
@@ -51,14 +55,14 @@ jobs:
       - name: Checkout Reviewed Commit
         uses: actions/checkout@v4
 
-      - name: Validate Manifest Metadata
+      - name: Validate Manifest & Official Gradle Version
         id: meta
         env:
           INPUT_SLUG: ${{ inputs.slug }}
           INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           python3 - <<'PY'
-          import json, os, sys
+          import json, os, re, sys
           if not os.path.isfile("vibe.json"):
               sys.exit("vibe.json not found in repository root")
           with open("vibe.json", "r", encoding="utf-8") as f:
@@ -71,12 +75,29 @@ jobs:
           tag = os.environ["INPUT_TAG"].strip() or str(data.get("releaseTag", "")).strip() or f"v{version}"
           binary_name = str(data.get("binaryName", f"{slug}.apk")).strip()
           firmware_name = str(data.get("firmwareName", "")).strip()
+
+          gradle_ver = "8.7"
+          wrapper_props = os.path.join("gradle", "wrapper", "gradle-wrapper.properties")
+          if os.path.isfile(wrapper_props):
+              text = open(wrapper_props, "r", encoding="utf-8").read()
+              m = re.search(r"^\s*distributionUrl\s*=\s*(.+)$", text, re.M)
+              if m:
+                  raw_url = m.group(1).strip().replace("\\:", ":")
+                  vm = re.fullmatch(
+                      r"https://services\.gradle\.org/distributions/gradle-([0-9]+(?:\.[0-9]+){1,2})-(?:bin|all)\.zip",
+                      raw_url,
+                  )
+                  if not vm:
+                      sys.exit(f"Untrusted Gradle distributionUrl in gradle-wrapper.properties: {raw_url}")
+                  gradle_ver = vm.group(1)
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"slug={slug}\n")
               out.write(f"version={version}\n")
               out.write(f"release_tag={tag}\n")
               out.write(f"binary_name={binary_name}\n")
               out.write(f"firmware_name={firmware_name}\n")
+              out.write(f"gradle_version={gradle_ver}\n")
           PY
 
       - name: Setup Java JDK 17
@@ -85,19 +106,21 @@ jobs:
           java-version: "17"
           distribution: "temurin"
 
-      - name: Setup Gradle
+      - name: Setup Official Verified Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.meta.outputs.gradle_version }}
 
-      - name: Build Clean Android Release APK
+      - name: Build Clean Android Release APK (Using Official Gradle)
         run: |
           rm -rf app/build/outputs/apk/release release-bin
-          chmod +x ./gradlew
-          ./gradlew --no-daemon assembleRelease
+          gradle --no-daemon assembleRelease
 
       - name: Package Freshly Built Unsigned APK & Firmware
         id: locate
         env:
           SLUG: ${{ steps.meta.outputs.slug }}
+          FIRMWARE_NAME: ${{ steps.meta.outputs.firmware_name }}
         run: |
           mkdir -p release-bin
           BUILT_APK=""
@@ -113,22 +136,31 @@ jobs:
           cp "$BUILT_APK" "release-bin/${UNSIGNED_NAME}"
           APK_SHA256=$(sha256sum "release-bin/${UNSIGNED_NAME}" | awk '{print $1}')
 
-          FW_NAMES=""
-          if [ -d "app/src/main/assets/firmware" ]; then
+          PRIMARY_FW=""
+          FW_SHA256=""
+          if [ -n "$FIRMWARE_NAME" ] && [ -f "app/src/main/assets/firmware/$FIRMWARE_NAME" ]; then
+            cp "app/src/main/assets/firmware/$FIRMWARE_NAME" release-bin/
+            PRIMARY_FW="$FIRMWARE_NAME"
+          elif [ -d "app/src/main/assets/firmware" ]; then
             for fw in app/src/main/assets/firmware/*.bin; do
               if [ -f "$fw" ]; then
                 cp "$fw" release-bin/
-                BN=$(basename "$fw")
-                FW_NAMES="${FW_NAMES:+$FW_NAMES,}$BN"
+                if [ -z "$PRIMARY_FW" ]; then
+                  PRIMARY_FW=$(basename "$fw")
+                fi
               fi
             done
+          fi
+          if [ -n "$PRIMARY_FW" ] && [ -f "release-bin/$PRIMARY_FW" ]; then
+            FW_SHA256=$(sha256sum "release-bin/$PRIMARY_FW" | awk '{print $1}')
           fi
 
           {
             echo "unsigned_name=${UNSIGNED_NAME}"
             echo "apk_sha256=${APK_SHA256}"
             echo "commit_sha=${GITHUB_SHA}"
-            echo "firmware_names=${FW_NAMES}"
+            echo "firmware_asset_name=${PRIMARY_FW}"
+            echo "firmware_sha256=${FW_SHA256}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload Attested Build Staging Assets to Private Release
@@ -156,7 +188,8 @@ jobs:
           BINARY_NAME: ${{ steps.meta.outputs.binary_name }}
           UNSIGNED_NAME: ${{ steps.locate.outputs.unsigned_name }}
           APK_SHA256: ${{ steps.locate.outputs.apk_sha256 }}
-          FIRMWARE_NAMES: ${{ steps.locate.outputs.firmware_names }}
+          FW_ASSET_NAME: ${{ steps.locate.outputs.firmware_asset_name }}
+          FW_SHA256: ${{ steps.locate.outputs.firmware_sha256 }}
         run: |
           python3 - <<'PY'
           import json, os, sys, urllib.error, urllib.parse, urllib.request
@@ -169,7 +202,13 @@ jobs:
           repo_full = os.environ["GITHUB_REPOSITORY"]
           commit_sha = os.environ["GITHUB_SHA"]
           apk_sha = os.environ["APK_SHA256"]
+          fw_sha = os.environ.get("FW_SHA256", "").strip()
+          fw_name = os.environ.get("FW_ASSET_NAME", "").strip()
+
           aud = f"https://tinkercraft.xyz/attest/v1/{repo_full}@{commit_sha}/{apk_sha}"
+          if fw_sha:
+              aud = f"{aud}/{fw_sha}"
+
           sep = "&" if "?" in req_url else "?"
           oidc_url = f"{req_url}{sep}audience={urllib.parse.quote(aud, safe='')}"
           req = urllib.request.Request(oidc_url, headers={"Authorization": f"bearer {req_tok}"})
@@ -177,7 +216,7 @@ jobs:
               oidc_jwt = json.loads(r.read().decode("utf-8"))["value"]
 
           owner, repo = repo_full.split("/", 1)
-          payload = json.dumps({
+          body_obj = {
               "owner": owner,
               "repo": repo,
               "slug": os.environ["SLUG"],
@@ -186,13 +225,15 @@ jobs:
               "binaryName": os.environ["BINARY_NAME"],
               "unsignedAssetName": os.environ["UNSIGNED_NAME"],
               "unsignedApkSha256": apk_sha,
-              "firmwareAssetNames": [x for x in os.environ["FIRMWARE_NAMES"].split(",") if x],
-          }).encode("utf-8")
+          }
+          if fw_name and fw_sha:
+              body_obj["firmwareAssetName"] = fw_name
+              body_obj["firmwareSha256"] = fw_sha
 
           store_url = os.environ["STORE_URL"].rstrip("/")
           sign_req = urllib.request.Request(
               f"{store_url}/api/builds/sign-release",
-              data=payload,
+              data=json.dumps(body_obj).encode("utf-8"),
               headers={
                   "Content-Type": "application/json",
                   "Authorization": f"Bearer {oidc_jwt}",
