@@ -1,4 +1,4 @@
-name: TinkerCraft Trusted Android Builder (Option B)
+name: TinkerCraft Trusted Android Builder (Option B — 2-Job Isolated)
 
 on:
   workflow_call:
@@ -20,36 +20,42 @@ on:
     outputs:
       apk_sha256:
         description: "SHA-256 of the built unsigned APK"
-        value: ${{ jobs.build-and-sign.outputs.apk_sha256 }}
+        value: ${{ jobs.attest-and-sign.outputs.apk_sha256 }}
       firmware_sha256:
         description: "SHA-256 of any attested ESP32 firmware binary"
-        value: ${{ jobs.build-and-sign.outputs.firmware_sha256 }}
+        value: ${{ jobs.attest-and-sign.outputs.firmware_sha256 }}
       commit_sha:
         description: "Exact caller commit SHA built"
-        value: ${{ jobs.build-and-sign.outputs.commit_sha }}
+        value: ${{ jobs.compile.outputs.commit_sha }}
       release_tag:
         description: "Release tag updated"
-        value: ${{ jobs.build-and-sign.outputs.release_tag }}
+        value: ${{ jobs.compile.outputs.release_tag }}
       signed_apk_sha256:
         description: "SHA-256 of the TinkerCraft-signed APK"
-        value: ${{ jobs.build-and-sign.outputs.signed_apk_sha256 }}
+        value: ${{ jobs.attest-and-sign.outputs.signed_apk_sha256 }}
       signing_cert_sha256:
         description: "SHA-256 of the TinkerCraft signing certificate"
-        value: ${{ jobs.build-and-sign.outputs.signing_cert_sha256 }}
+        value: ${{ jobs.attest-and-sign.outputs.signing_cert_sha256 }}
+      package_name:
+        description: "Verified Android applicationId from compiled APK"
+        value: ${{ jobs.attest-and-sign.outputs.package_name }}
 
 jobs:
-  build-and-sign:
+  # Job 1: Untrusted Gradle compilation runs with strictly read-only permissions
+  # and ZERO access to GitHub OIDC token minting or release write credentials.
+  compile:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     outputs:
-      apk_sha256: ${{ steps.locate.outputs.apk_sha256 }}
-      firmware_sha256: ${{ steps.locate.outputs.firmware_sha256 }}
-      commit_sha: ${{ steps.locate.outputs.commit_sha }}
+      slug: ${{ steps.meta.outputs.slug }}
+      version: ${{ steps.meta.outputs.version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
-      signed_apk_sha256: ${{ steps.sign.outputs.signed_apk_sha256 }}
-      signing_cert_sha256: ${{ steps.sign.outputs.signing_cert_sha256 }}
+      binary_name: ${{ steps.meta.outputs.binary_name }}
+      unsigned_name: ${{ steps.stage.outputs.unsigned_name }}
+      firmware_asset_name: ${{ steps.stage.outputs.firmware_asset_name }}
+      commit_sha: ${{ steps.stage.outputs.commit_sha }}
+      artifact_name: ${{ steps.stage.outputs.artifact_name }}
 
     steps:
       - name: Checkout Reviewed Commit
@@ -61,7 +67,7 @@ jobs:
           INPUT_SLUG: ${{ inputs.slug }}
           INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          python3 - <<'PY'
+          python3 - <<'PY2'
           import json, os, re, sys
           if not os.path.isfile("vibe.json"):
               sys.exit("vibe.json not found in repository root")
@@ -69,12 +75,18 @@ jobs:
               data = json.load(f)
           slug = str(data.get("slug", "")).strip().lower()
           expected = os.environ["INPUT_SLUG"].strip().lower()
-          if not slug or slug != expected:
-              sys.exit(f"vibe.json slug '{slug}' does not match workflow input '{expected}'")
+          if not slug or slug != expected or not re.fullmatch(r"[a-z0-9-]+", slug):
+              sys.exit(f"vibe.json slug '{slug}' does not match valid workflow input '{expected}'")
           version = str(data.get("version", "1.0.0")).strip().lstrip("v")
+          if not re.fullmatch(r"[0-9A-Za-z._-]+", version):
+              sys.exit(f"Invalid version in vibe.json: {version}")
           tag = os.environ["INPUT_TAG"].strip() or str(data.get("releaseTag", "")).strip() or f"v{version}"
-          binary_name = str(data.get("binaryName", f"{slug}.apk")).strip()
-          firmware_name = str(data.get("firmwareName", "")).strip()
+          if not re.fullmatch(r"[0-9A-Za-z._-]+", tag):
+              sys.exit(f"Invalid releaseTag: {tag}")
+          raw_bin = str(data.get("binaryName", f"{slug}.apk")).strip()
+          binary_name = os.path.basename(raw_bin) if raw_bin else f"{slug}.apk"
+          raw_fw = str(data.get("firmwareName", "")).strip()
+          firmware_name = os.path.basename(raw_fw) if raw_fw else ""
 
           gradle_ver = "8.7"
           wrapper_props = os.path.join("gradle", "wrapper", "gradle-wrapper.properties")
@@ -98,7 +110,7 @@ jobs:
               out.write(f"binary_name={binary_name}\n")
               out.write(f"firmware_name={firmware_name}\n")
               out.write(f"gradle_version={gradle_ver}\n")
-          PY
+          PY2
 
       - name: Setup Java JDK 17
         uses: actions/setup-java@v4
@@ -111,16 +123,18 @@ jobs:
         with:
           gradle-version: ${{ steps.meta.outputs.gradle_version }}
 
-      - name: Build Clean Android Release APK (Using Official Gradle)
+      - name: Build Clean Android Release APK (Isolated Read-Only Job)
         run: |
           rm -rf app/build/outputs/apk/release release-bin
           gradle --no-daemon assembleRelease
 
-      - name: Package Freshly Built Unsigned APK & Firmware
-        id: locate
+      - name: Stage Compiled APK & Optional Firmware
+        id: stage
         env:
           SLUG: ${{ steps.meta.outputs.slug }}
           FIRMWARE_NAME: ${{ steps.meta.outputs.firmware_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           mkdir -p release-bin
           BUILT_APK=""
@@ -134,10 +148,8 @@ jobs:
           fi
           UNSIGNED_NAME="${SLUG}-unsigned.apk"
           cp "$BUILT_APK" "release-bin/${UNSIGNED_NAME}"
-          APK_SHA256=$(sha256sum "release-bin/${UNSIGNED_NAME}" | awk '{print $1}')
 
           PRIMARY_FW=""
-          FW_SHA256=""
           if [ -n "$FIRMWARE_NAME" ] && [ -f "app/src/main/assets/firmware/$FIRMWARE_NAME" ]; then
             cp "app/src/main/assets/firmware/$FIRMWARE_NAME" release-bin/
             PRIMARY_FW="$FIRMWARE_NAME"
@@ -151,47 +163,97 @@ jobs:
               fi
             done
           fi
-          if [ -n "$PRIMARY_FW" ] && [ -f "release-bin/$PRIMARY_FW" ]; then
-            FW_SHA256=$(sha256sum "release-bin/$PRIMARY_FW" | awk '{print $1}')
-          fi
 
+          ARTIFACT_NAME="tc-unsigned-${SLUG}-${RUN_ID}-${RUN_ATTEMPT}"
           {
             echo "unsigned_name=${UNSIGNED_NAME}"
-            echo "apk_sha256=${APK_SHA256}"
-            echo "commit_sha=${GITHUB_SHA}"
             echo "firmware_asset_name=${PRIMARY_FW}"
+            echo "commit_sha=${GITHUB_SHA}"
+            echo "artifact_name=${ARTIFACT_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Staged Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.artifact_name }}
+          path: release-bin/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Job 2: Clean isolated VM with NO repository checkout and NO caller code execution.
+  # Hashes the compiled artifact, uploads to private release, mints OIDC proof, and signs.
+  attest-and-sign:
+    needs: compile
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      apk_sha256: ${{ steps.digests.outputs.apk_sha256 }}
+      firmware_sha256: ${{ steps.digests.outputs.firmware_sha256 }}
+      signed_apk_sha256: ${{ steps.sign.outputs.signed_apk_sha256 }}
+      signing_cert_sha256: ${{ steps.sign.outputs.signing_cert_sha256 }}
+      package_name: ${{ steps.sign.outputs.package_name }}
+
+    steps:
+      - name: Download Staged Build Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.compile.outputs.artifact_name }}
+          path: release-bin
+
+      - name: Compute Cryptographic SHA-256 Digests
+        id: digests
+        env:
+          UNSIGNED_NAME: ${{ needs.compile.outputs.unsigned_name }}
+          FW_NAME: ${{ needs.compile.outputs.firmware_asset_name }}
+        run: |
+          if [ ! -f "release-bin/${UNSIGNED_NAME}" ]; then
+            echo "Missing staged APK release-bin/${UNSIGNED_NAME}"
+            exit 1
+          fi
+          APK_SHA256=$(sha256sum "release-bin/${UNSIGNED_NAME}" | awk '{print $1}')
+          FW_SHA256=""
+          if [ -n "$FW_NAME" ] && [ -f "release-bin/${FW_NAME}" ]; then
+            FW_SHA256=$(sha256sum "release-bin/${FW_NAME}" | awk '{print $1}')
+          fi
+          {
+            echo "apk_sha256=${APK_SHA256}"
             echo "firmware_sha256=${FW_SHA256}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload Attested Build Staging Assets to Private Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.release_tag }}
-          SLUG: ${{ steps.meta.outputs.slug }}
+          TAG: ${{ needs.compile.outputs.release_tag }}
+          SLUG: ${{ needs.compile.outputs.slug }}
+          COMMIT_SHA: ${{ needs.compile.outputs.commit_sha }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" release-bin/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" release-bin/* \
               --repo "$GITHUB_REPOSITORY" \
+              --target "$COMMIT_SHA" \
               --title "Release $TAG" \
-              --notes "Gated TinkerCraft Option B release for ${SLUG} (commit ${GITHUB_SHA})."
+              --notes "Gated TinkerCraft Option B release for ${SLUG} (commit ${COMMIT_SHA})."
           fi
 
       - name: Request OIDC Build Proof & Sign via TinkerCraft
         id: sign
         env:
           STORE_URL: ${{ inputs.store_url }}
-          SLUG: ${{ steps.meta.outputs.slug }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-          BINARY_NAME: ${{ steps.meta.outputs.binary_name }}
-          UNSIGNED_NAME: ${{ steps.locate.outputs.unsigned_name }}
-          APK_SHA256: ${{ steps.locate.outputs.apk_sha256 }}
-          FW_ASSET_NAME: ${{ steps.locate.outputs.firmware_asset_name }}
-          FW_SHA256: ${{ steps.locate.outputs.firmware_sha256 }}
+          SLUG: ${{ needs.compile.outputs.slug }}
+          VERSION: ${{ needs.compile.outputs.version }}
+          RELEASE_TAG: ${{ needs.compile.outputs.release_tag }}
+          BINARY_NAME: ${{ needs.compile.outputs.binary_name }}
+          UNSIGNED_NAME: ${{ needs.compile.outputs.unsigned_name }}
+          COMMIT_SHA: ${{ needs.compile.outputs.commit_sha }}
+          APK_SHA256: ${{ steps.digests.outputs.apk_sha256 }}
+          FW_ASSET_NAME: ${{ needs.compile.outputs.firmware_asset_name }}
+          FW_SHA256: ${{ steps.digests.outputs.firmware_sha256 }}
         run: |
-          python3 - <<'PY'
+          python3 - <<'PY2'
           import json, os, sys, urllib.error, urllib.parse, urllib.request
 
           req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
@@ -200,7 +262,7 @@ jobs:
               sys.exit("GitHub Actions OIDC env vars missing; ensure permissions.id-token: write")
 
           repo_full = os.environ["GITHUB_REPOSITORY"]
-          commit_sha = os.environ["GITHUB_SHA"]
+          commit_sha = os.environ["COMMIT_SHA"]
           apk_sha = os.environ["APK_SHA256"]
           fw_sha = os.environ.get("FW_SHA256", "").strip()
           fw_name = os.environ.get("FW_ASSET_NAME", "").strip()
@@ -237,7 +299,7 @@ jobs:
               headers={
                   "Content-Type": "application/json",
                   "Authorization": f"Bearer {oidc_jwt}",
-                  "User-Agent": "TinkerCraft-Builder-Workflow/1.0",
+                  "User-Agent": "TinkerCraft-Builder-Workflow/2.0",
               },
               method="POST",
           )
@@ -251,5 +313,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"signed_apk_sha256={res_data.get('signedApkSha256', '')}\n")
               out.write(f"signing_cert_sha256={res_data.get('signingCertSha256', '')}\n")
+              out.write(f"package_name={res_data.get('packageName', '')}\n")
           print("Signed & pushed back to private release:", json.dumps(res_data, indent=2))
-          PY
+          PY2
