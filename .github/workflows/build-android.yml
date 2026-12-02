@@ -1,0 +1,214 @@
+name: TinkerCraft Trusted Android Builder (Option B)
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: "App slug matching vibe.json"
+        required: true
+        type: string
+      release_tag:
+        description: "Optional release tag override (defaults to v<version>)"
+        required: false
+        type: string
+        default: ""
+      store_url:
+        description: "TinkerCraft store base URL"
+        required: false
+        type: string
+        default: "https://tinkercraft.xyz"
+    outputs:
+      apk_sha256:
+        description: "SHA-256 of the built unsigned APK"
+        value: ${{ jobs.build-and-sign.outputs.apk_sha256 }}
+      commit_sha:
+        description: "Exact caller commit SHA built"
+        value: ${{ jobs.build-and-sign.outputs.commit_sha }}
+      release_tag:
+        description: "Release tag updated"
+        value: ${{ jobs.build-and-sign.outputs.release_tag }}
+      signed_apk_sha256:
+        description: "SHA-256 of the TinkerCraft-signed APK"
+        value: ${{ jobs.build-and-sign.outputs.signed_apk_sha256 }}
+      signing_cert_sha256:
+        description: "SHA-256 of the TinkerCraft signing certificate"
+        value: ${{ jobs.build-and-sign.outputs.signing_cert_sha256 }}
+
+jobs:
+  build-and-sign:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      apk_sha256: ${{ steps.locate.outputs.apk_sha256 }}
+      commit_sha: ${{ steps.locate.outputs.commit_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      signed_apk_sha256: ${{ steps.sign.outputs.signed_apk_sha256 }}
+      signing_cert_sha256: ${{ steps.sign.outputs.signing_cert_sha256 }}
+
+    steps:
+      - name: Checkout Reviewed Commit
+        uses: actions/checkout@v4
+
+      - name: Validate Manifest Metadata
+        id: meta
+        env:
+          INPUT_SLUG: ${{ inputs.slug }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          if not os.path.isfile("vibe.json"):
+              sys.exit("vibe.json not found in repository root")
+          with open("vibe.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          slug = str(data.get("slug", "")).strip().lower()
+          expected = os.environ["INPUT_SLUG"].strip().lower()
+          if not slug or slug != expected:
+              sys.exit(f"vibe.json slug '{slug}' does not match workflow input '{expected}'")
+          version = str(data.get("version", "1.0.0")).strip().lstrip("v")
+          tag = os.environ["INPUT_TAG"].strip() or str(data.get("releaseTag", "")).strip() or f"v{version}"
+          binary_name = str(data.get("binaryName", f"{slug}.apk")).strip()
+          firmware_name = str(data.get("firmwareName", "")).strip()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"slug={slug}\n")
+              out.write(f"version={version}\n")
+              out.write(f"release_tag={tag}\n")
+              out.write(f"binary_name={binary_name}\n")
+              out.write(f"firmware_name={firmware_name}\n")
+          PY
+
+      - name: Setup Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Clean Android Release APK
+        run: |
+          rm -rf app/build/outputs/apk/release release-bin
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Package Freshly Built Unsigned APK & Firmware
+        id: locate
+        env:
+          SLUG: ${{ steps.meta.outputs.slug }}
+        run: |
+          mkdir -p release-bin
+          BUILT_APK=""
+          if [ -f "app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
+            BUILT_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          elif [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+            BUILT_APK="app/build/outputs/apk/release/app-release.apk"
+          else
+            echo "No release APK produced by Gradle assembleRelease"
+            exit 1
+          fi
+          UNSIGNED_NAME="${SLUG}-unsigned.apk"
+          cp "$BUILT_APK" "release-bin/${UNSIGNED_NAME}"
+          APK_SHA256=$(sha256sum "release-bin/${UNSIGNED_NAME}" | awk '{print $1}')
+
+          FW_NAMES=""
+          if [ -d "app/src/main/assets/firmware" ]; then
+            for fw in app/src/main/assets/firmware/*.bin; do
+              if [ -f "$fw" ]; then
+                cp "$fw" release-bin/
+                BN=$(basename "$fw")
+                FW_NAMES="${FW_NAMES:+$FW_NAMES,}$BN"
+              fi
+            done
+          fi
+
+          {
+            echo "unsigned_name=${UNSIGNED_NAME}"
+            echo "apk_sha256=${APK_SHA256}"
+            echo "commit_sha=${GITHUB_SHA}"
+            echo "firmware_names=${FW_NAMES}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Attested Build Staging Assets to Private Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.release_tag }}
+          SLUG: ${{ steps.meta.outputs.slug }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-bin/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-bin/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Release $TAG" \
+              --notes "Gated TinkerCraft Option B release for ${SLUG} (commit ${GITHUB_SHA})."
+          fi
+
+      - name: Request OIDC Build Proof & Sign via TinkerCraft
+        id: sign
+        env:
+          STORE_URL: ${{ inputs.store_url }}
+          SLUG: ${{ steps.meta.outputs.slug }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          BINARY_NAME: ${{ steps.meta.outputs.binary_name }}
+          UNSIGNED_NAME: ${{ steps.locate.outputs.unsigned_name }}
+          APK_SHA256: ${{ steps.locate.outputs.apk_sha256 }}
+          FIRMWARE_NAMES: ${{ steps.locate.outputs.firmware_names }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+          req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+          if not req_url or not req_tok:
+              sys.exit("GitHub Actions OIDC env vars missing; ensure permissions.id-token: write")
+
+          repo_full = os.environ["GITHUB_REPOSITORY"]
+          commit_sha = os.environ["GITHUB_SHA"]
+          apk_sha = os.environ["APK_SHA256"]
+          aud = f"https://tinkercraft.xyz/attest/v1/{repo_full}@{commit_sha}/{apk_sha}"
+          sep = "&" if "?" in req_url else "?"
+          oidc_url = f"{req_url}{sep}audience={urllib.parse.quote(aud, safe='')}"
+          req = urllib.request.Request(oidc_url, headers={"Authorization": f"bearer {req_tok}"})
+          with urllib.request.urlopen(req, timeout=20) as r:
+              oidc_jwt = json.loads(r.read().decode("utf-8"))["value"]
+
+          owner, repo = repo_full.split("/", 1)
+          payload = json.dumps({
+              "owner": owner,
+              "repo": repo,
+              "slug": os.environ["SLUG"],
+              "version": os.environ["VERSION"],
+              "releaseTag": os.environ["RELEASE_TAG"],
+              "binaryName": os.environ["BINARY_NAME"],
+              "unsignedAssetName": os.environ["UNSIGNED_NAME"],
+              "unsignedApkSha256": apk_sha,
+              "firmwareAssetNames": [x for x in os.environ["FIRMWARE_NAMES"].split(",") if x],
+          }).encode("utf-8")
+
+          store_url = os.environ["STORE_URL"].rstrip("/")
+          sign_req = urllib.request.Request(
+              f"{store_url}/api/builds/sign-release",
+              data=payload,
+              headers={
+                  "Content-Type": "application/json",
+                  "Authorization": f"Bearer {oidc_jwt}",
+                  "User-Agent": "TinkerCraft-Builder-Workflow/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(sign_req, timeout=120) as resp:
+                  res_data = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as e:
+              body = e.read().decode("utf-8", errors="ignore")
+              sys.exit(f"TinkerCraft /api/builds/sign-release failed (HTTP {e.code}): {body}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"signed_apk_sha256={res_data.get('signedApkSha256', '')}\n")
+              out.write(f"signing_cert_sha256={res_data.get('signingCertSha256', '')}\n")
+          print("Signed & pushed back to private release:", json.dumps(res_data, indent=2))
+          PY
