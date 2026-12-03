@@ -317,7 +317,7 @@ jobs:
             | python3 -c "import json,sys; print(json.load(sys.stdin)['value'])")
           echo "::add-mask::$OIDC_JWT"
 
-          PAYLOAD=$(python3 - <<'PY'
+          python3 - <<'PY' > payload.json
           import base64, json, os
           fw_bytes = open(os.path.join("release-bin", os.environ["FW_NAME"]), "rb").read()
           scan_report = None
@@ -337,12 +337,11 @@ jobs:
               "scanReport": scan_report,
           }))
           PY
-          )
 
           RESP=$(curl -fsS -X POST "${STORE_CLEAN}/api/builds/sign-firmware" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $OIDC_JWT" \
-            -d "$PAYLOAD")
+            -d @payload.json)
 
           python3 -c '
           import base64, json, os, sys
