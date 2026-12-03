@@ -1,4 +1,4 @@
-name: TinkerCraft Trusted Android Builder (Option B — 2-Job Isolated)
+name: TinkerCraft Trusted Android Builder (Option B — 3-Job Isolated)
 
 on:
   workflow_call:
@@ -41,9 +41,243 @@ on:
         value: ${{ jobs.attest-and-sign.outputs.package_name }}
 
 jobs:
-  # Job 1: Untrusted Gradle compilation runs with strictly read-only permissions
+  # Job 1: Deterministic Static & AST Security Scan (NO Gradle execution, NO id-token).
+  # Isolated from Job 2 so malicious build.gradle.kts scripts cannot alter scan-report.json.
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      scan_artifact_name: ${{ steps.static.outputs.scan_artifact_name }}
+      scan_sha256: ${{ steps.static.outputs.scan_sha256 }}
+
+    steps:
+      - name: Checkout Commit for Static Inspection
+        uses: actions/checkout@v4
+
+      - name: Run Deterministic Static & Kid-Safe Security Scan
+        id: static
+        env:
+          INPUT_SLUG: ${{ inputs.slug }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 - <<'PY_SCAN'
+          import hashlib, json, math, os, re, sys, urllib.parse, xml.etree.ElementTree as ET
+
+          if not os.path.isfile("vibe.json"):
+              sys.exit("vibe.json not found in repository root")
+
+          with open("vibe.json", "r", encoding="utf-8") as f:
+              vibe = json.load(f)
+
+          slug = str(vibe.get("slug", "")).strip().lower()
+          expected_slug = os.environ["INPUT_SLUG"].strip().lower()
+          if not slug or slug != expected_slug:
+              sys.exit(f"vibe.json slug '{slug}' does not match workflow input '{expected_slug}'")
+
+          network_allow = [str(h).strip().lower() for h in (vibe.get("networkAllow") or []) if str(h).strip()]
+          capabilities = vibe.get("capabilities") or {}
+          critical_findings = []
+          manual_triggers = []
+          found_urls = set()
+          manifest_permissions = []
+
+          def add_critical(cat, path, msg, line=None):
+              item = {"severity": "critical", "category": cat, "file": path, "message": msg}
+              if line is not None:
+                  item["line"] = line
+              critical_findings.append(item)
+
+          def add_manual(cat, path, msg, line=None):
+              item = {"severity": "medium", "category": cat, "file": path, "message": msg}
+              if line is not None:
+                  item["line"] = line
+              manual_triggers.append(item)
+
+          # 1. Hidden precompiled binaries & Gradle supply-chain tampering
+          banned_binary_exts = {".jar", ".aar", ".so", ".dex", ".exe", ".dll", ".dylib"}
+          allowed_wrapper = os.path.normpath(os.path.join("gradle", "wrapper", "gradle-wrapper.jar"))
+          has_firmware_bin = False
+          has_firmware_src = False
+
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".gradle", "build")]
+              for fname in files:
+                  rel = os.path.normpath(os.path.join(root, fname)).lstrip("./")
+                  ext = os.path.splitext(fname)[1].lower()
+                  if ext in banned_binary_exts and rel != allowed_wrapper:
+                      add_critical("hidden_binary", rel, f"Precompiled binary artifact '{rel}' is not allowed in source repo.")
+                  if ext == ".bin" and "assets/firmware" in rel.replace("\\", "/"):
+                      has_firmware_bin = True
+                  if ext in {".ino", ".c", ".cpp", ".h", ".hpp"}:
+                      has_firmware_src = True
+
+          if os.path.isdir("buildSrc"):
+              add_critical("gradle_tampering", "buildSrc", "Custom buildSrc/ Gradle plugin code is disallowed.")
+
+          for gpath in ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle", "app/build.gradle.kts", "app/build.gradle"]:
+              if not os.path.isfile(gpath):
+                  continue
+              gtxt = open(gpath, "r", encoding="utf-8", errors="ignore").read()
+              for idx, line in enumerate(gtxt.splitlines(), 1):
+                  if re.search(r"\b(exec|ProcessBuilder|Runtime\.getRuntime|curl\s+|wget\s+)\b", line):
+                      add_critical("gradle_tampering", gpath, "Shell/network execution inside Gradle script is disallowed.", idx)
+                  for um in re.finditer(r"https?://[^\s\"')>]+", line):
+                      host = (urllib.parse.urlparse(um.group(0)).hostname or "").lower()
+                      allowed_gradle_hosts = {
+                          "dl.google.com", "repo.maven.apache.org", "repo1.maven.org",
+                          "plugins.gradle.org", "services.gradle.org", "jitpack.io",
+                      }
+                      if host and host not in allowed_gradle_hosts:
+                          add_critical("untrusted_maven_repo", gpath, f"Untrusted Gradle repository/URL '{host}'", idx)
+
+          if has_firmware_bin and not has_firmware_src:
+              add_manual("prebuilt_firmware_blob", "app/src/main/assets/firmware", "Prebuilt .bin firmware present without .ino/.cpp source in repo.")
+
+          # 2. AndroidManifest.xml permissions & components
+          manifest_path = os.path.join("app", "src", "main", "AndroidManifest.xml")
+          if os.path.isfile(manifest_path):
+              try:
+                  tree = ET.parse(manifest_path)
+                  ns = "{http://schemas.android.com/apk/res/android}"
+                  for up in tree.findall(".//uses-permission"):
+                      pname = up.attrib.get(f"{ns}name") or up.attrib.get("name") or ""
+                      if pname:
+                          manifest_permissions.append(pname)
+                  for app_el in tree.findall(".//application"):
+                      if app_el.attrib.get(f"{ns}usesCleartextTraffic", "").lower() == "true":
+                          add_critical("cleartext_traffic", manifest_path, "android:usesCleartextTraffic=\"true\" is forbidden.")
+                  for svc in tree.findall(".//service") + tree.findall(".//receiver"):
+                      perm = svc.attrib.get(f"{ns}permission", "")
+                      if "BIND_ACCESSIBILITY_SERVICE" in perm or "BIND_DEVICE_ADMIN" in perm:
+                          add_critical("privileged_component", manifest_path, f"High-privilege Android component ({perm}) is disallowed.")
+              except Exception as exc:
+                  add_critical("malformed_manifest", manifest_path, f"Failed parsing AndroidManifest.xml: {exc}")
+
+          # 3. Kotlin / Java / C++ / Arduino source scan
+          banned_android_re = [
+              ("dynamic_code_loading", re.compile(r"\b(DexClassLoader|PathClassLoader|InMemoryDexClassLoader|BaseDexClassLoader)\b"), "Dynamic code loading is forbidden."),
+              ("shell_execution", re.compile(r"(Runtime\.getRuntime\s*\(\s*\)\s*\.exec\b|\bProcessBuilder\s*\()"), "Shell process execution is forbidden."),
+              ("native_load", re.compile(r"\bSystem\.(loadLibrary|load)\s*\("), "Native library loading requires manual review."),
+              ("webview_js_bridge", re.compile(r"\baddJavascriptInterface\s*\("), "WebView JS bridge is forbidden in standalone apps."),
+          ]
+          manual_android_re = [
+              ("reflection", re.compile(r"\b(Class\.forName|getDeclaredMethod|getMethod\s*\(|\.invoke\s*\()"), "Java reflection requires manual review."),
+              ("base64_decode", re.compile(r"\b(Base64\.decode|java\.util\.Base64\.getDecoder)\b"), "Runtime Base64 decoding requires manual review."),
+              ("external_intent", re.compile(r"\bIntent\.ACTION_VIEW\b"), "External browser/URL intent requires semantic & Kid-Safe UI review."),
+          ]
+          esp32_critical_re = [
+              ("usb_hid_badusb", re.compile(r"\b(TinyUSB|USBHIDKeyboard|USBHIDMouse|USBHIDConsumerControl|tud_hid_)\b"), "ESP32 USB HID emulation (BadUSB risk) is forbidden."),
+              ("network_sniffing", re.compile(r"\b(esp_wifi_set_promiscuous|wifi_promiscuous_enable|WIFI_PROMISCUOUS_FILTER)\b"), "Promiscuous Wi-Fi sniffing is forbidden."),
+              ("shell_execution", re.compile(r"\b(system|popen)\s*\("), "Arbitrary shell execution in firmware is forbidden."),
+              ("stealth_ota", re.compile(r"\b(esp_ota_begin|Update\.begin|httpUpdate\.update)\b"), "Unverified firmware OTA updates are forbidden."),
+          ]
+          esp32_manual_re = [
+              ("wifi_scan", re.compile(r"\b(WiFi\.scanNetworks|esp_wifi_scan_start|esp_ble_gap_start_scanning)\b"), "Wi-Fi/BLE scanning requires manual review."),
+          ]
+
+          def shannon_entropy(s):
+              if not s:
+                  return 0.0
+              counts = {}
+              for ch in s:
+                  counts[ch] = counts.get(ch, 0) + 1
+              return -sum((c / len(s)) * math.log2(c / len(s)) for c in counts.values())
+
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".gradle", "build", "gradle")]
+              for fname in files:
+                  rel = os.path.normpath(os.path.join(root, fname)).lstrip("./")
+                  ext = os.path.splitext(fname)[1].lower()
+                  if ext not in {".kt", ".java", ".xml", ".ino", ".c", ".cpp", ".h", ".hpp"}:
+                      continue
+                  content = open(rel, "r", encoding="utf-8", errors="ignore").read()
+                  is_android = ext in {".kt", ".java", ".xml"}
+                  is_esp32 = ext in {".ino", ".c", ".cpp", ".h", ".hpp"}
+
+                  for idx, line in enumerate(content.splitlines(), 1):
+                      stripped = line.strip()
+                      if stripped.startswith("//") or stripped.startswith("*"):
+                          continue
+                      if is_android:
+                          for cat, rx, msg in banned_android_re:
+                              if rx.search(line):
+                                  if cat == "native_load":
+                                      add_manual(cat, rel, msg, idx)
+                                  else:
+                                      add_critical(cat, rel, msg, idx)
+                          for cat, rx, msg in manual_android_re:
+                              if rx.search(line):
+                                  add_manual(cat, rel, msg, idx)
+                      if is_esp32:
+                          for cat, rx, msg in esp32_critical_re:
+                              if rx.search(line):
+                                  add_critical(cat, rel, msg, idx)
+                          for cat, rx, msg in esp32_manual_re:
+                              if rx.search(line):
+                                  add_manual(cat, rel, msg, idx)
+
+                      # URL & IP literal check (skip XML namespace schemas)
+                      for um in re.finditer(r"https?://[^\s\"')><]+", line):
+                          u = um.group(0)
+                          host = (urllib.parse.urlparse(u).hostname or "").lower()
+                          if host in {"schemas.android.com", "www.w3.org", "tinkercraft.xyz", "github.com"}:
+                              continue
+                          found_urls.add(u)
+                          if u.lower().startswith("http://") and host not in {"localhost", "127.0.0.1", "10.0.2.2"}:
+                              add_critical("cleartext_url", rel, f"Cleartext HTTP URL '{u}' is forbidden.", idx)
+                          if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host) and host not in {"127.0.0.1", "10.0.2.2"}:
+                              add_manual("raw_ip_literal", rel, f"Hardcoded IP literal '{host}' requires manual review.", idx)
+                          if host and network_allow and host not in network_allow and host not in {"127.0.0.1", "10.0.2.2"}:
+                              add_manual("undeclared_network_host", rel, f"Host '{host}' is not listed in vibe.json networkAllow.", idx)
+
+                      # High-entropy encoded string detector (e.g., long base64/XOR blobs)
+                      for sm in re.finditer(r'"([A-Za-z0-9+/=_-]{64,})"', line):
+                          token = sm.group(1)
+                          if shannon_entropy(token) > 4.6:
+                              add_manual("high_entropy_blob", rel, "High-entropy encoded literal detected (possible obfuscated payload).", idx)
+
+          report = {
+              "scannerVersion": "1.0.0",
+              "slug": slug,
+              "commitSha": os.environ["GITHUB_SHA"],
+              "passed": len(critical_findings) == 0,
+              "criticalFindings": critical_findings,
+              "manualReviewTriggers": manual_triggers,
+              "manifestPermissions": sorted(set(manifest_permissions)),
+              "declaredCapabilities": capabilities,
+              "networkAllow": network_allow,
+              "foundUrls": sorted(found_urls),
+              "hasFirmwareSource": has_firmware_src,
+              "hasPrebuiltFirmware": has_firmware_bin,
+          }
+          with open("scan-report.json", "w", encoding="utf-8") as out_f:
+              json.dump(report, out_f, indent=2)
+
+          scan_sha = hashlib.sha256(open("scan-report.json", "rb").read()).hexdigest()
+          artifact_name = f"tc-scan-{slug}-{os.environ['RUN_ID']}-{os.environ['RUN_ATTEMPT']}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"scan_artifact_name={artifact_name}\n")
+              gh_out.write(f"scan_sha256={scan_sha}\n")
+
+          print(json.dumps(report, indent=2))
+          if critical_findings:
+              sys.exit(f"Static security scan failed with {len(critical_findings)} critical finding(s).")
+          PY_SCAN
+
+      - name: Upload Static Scan Report Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.static.outputs.scan_artifact_name }}
+          path: scan-report.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # Job 2: Untrusted Gradle/Firmware compilation runs with strictly read-only permissions
   # and ZERO access to GitHub OIDC token minting or release write credentials.
   compile:
+    needs: scan
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -180,10 +414,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Job 2: Clean isolated VM with NO repository checkout and NO caller code execution.
-  # Hashes the compiled artifact, uploads to private release, mints OIDC proof, and signs.
+  # Job 3: Clean isolated VM with NO repository checkout and NO caller code execution.
+  # Hashes scan-report.json + compiled artifacts, uploads to private release, mints OIDC proof, and signs.
   attest-and-sign:
-    needs: compile
+    needs: [scan, compile]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -196,6 +430,12 @@ jobs:
       package_name: ${{ steps.sign.outputs.package_name }}
 
     steps:
+      - name: Download Static Scan Report
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.scan.outputs.scan_artifact_name }}
+          path: scan-meta
+
       - name: Download Staged Build Artifact
         uses: actions/download-artifact@v4
         with:
@@ -212,13 +452,19 @@ jobs:
             echo "Missing staged APK release-bin/${UNSIGNED_NAME}"
             exit 1
           fi
+          if [ ! -f "scan-meta/scan-report.json" ]; then
+            echo "Missing static scan report scan-meta/scan-report.json"
+            exit 1
+          fi
           APK_SHA256=$(sha256sum "release-bin/${UNSIGNED_NAME}" | awk '{print $1}')
+          SCAN_SHA256=$(sha256sum "scan-meta/scan-report.json" | awk '{print $1}')
           FW_SHA256=""
           if [ -n "$FW_NAME" ] && [ -f "release-bin/${FW_NAME}" ]; then
             FW_SHA256=$(sha256sum "release-bin/${FW_NAME}" | awk '{print $1}')
           fi
           {
             echo "apk_sha256=${APK_SHA256}"
+            echo "scan_sha256=${SCAN_SHA256}"
             echo "firmware_sha256=${FW_SHA256}"
           } >> "$GITHUB_OUTPUT"
 
@@ -250,6 +496,7 @@ jobs:
           UNSIGNED_NAME: ${{ needs.compile.outputs.unsigned_name }}
           COMMIT_SHA: ${{ needs.compile.outputs.commit_sha }}
           APK_SHA256: ${{ steps.digests.outputs.apk_sha256 }}
+          SCAN_SHA256: ${{ steps.digests.outputs.scan_sha256 }}
           FW_ASSET_NAME: ${{ needs.compile.outputs.firmware_asset_name }}
           FW_SHA256: ${{ steps.digests.outputs.firmware_sha256 }}
         run: |
@@ -277,6 +524,9 @@ jobs:
           with urllib.request.urlopen(req, timeout=20) as r:
               oidc_jwt = json.loads(r.read().decode("utf-8"))["value"]
 
+          with open("scan-meta/scan-report.json", "r", encoding="utf-8") as sf:
+              scan_report = json.load(sf)
+
           owner, repo = repo_full.split("/", 1)
           body_obj = {
               "owner": owner,
@@ -287,6 +537,8 @@ jobs:
               "binaryName": os.environ["BINARY_NAME"],
               "unsignedAssetName": os.environ["UNSIGNED_NAME"],
               "unsignedApkSha256": apk_sha,
+              "scanReport": scan_report,
+              "scanReportSha256": os.environ["SCAN_SHA256"],
           }
           if fw_name and fw_sha:
               body_obj["firmwareAssetName"] = fw_name
@@ -299,7 +551,7 @@ jobs:
               headers={
                   "Content-Type": "application/json",
                   "Authorization": f"Bearer {oidc_jwt}",
-                  "User-Agent": "TinkerCraft-Builder-Workflow/2.0",
+                  "User-Agent": "TinkerCraft-Builder-Workflow/3.0",
               },
               method="POST",
           )
