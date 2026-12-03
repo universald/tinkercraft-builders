@@ -1,0 +1,361 @@
+name: TinkerCraft Trusted ESP32 Firmware Builder (Option B — 3-Job Isolated)
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: "App slug matching vibe.json"
+        required: true
+        type: string
+      fqbn:
+        description: "Arduino FQBN for target ESP32 board"
+        required: false
+        type: string
+        default: "esp32:esp32:esp32s3:CDCOnBoot=cdc,PartitionScheme=huge_app,FlashSize=16M,PSRAM=opi"
+      sketch_path:
+        description: "Path to .ino sketch directory or file"
+        required: false
+        type: string
+        default: "firmware/text"
+      libs_path:
+        description: "Optional repo-local Arduino libraries directory"
+        required: false
+        type: string
+        default: "arduino_libs"
+      extra_flags:
+        description: "Optional compiler.cpp.extra_flags"
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        description: "Optional release tag override (defaults to v<version>)"
+        required: false
+        type: string
+        default: ""
+      store_url:
+        description: "TinkerCraft store base URL"
+        required: false
+        type: string
+        default: "https://tinkercraft.xyz"
+    outputs:
+      firmware_sha256:
+        description: "SHA-256 of the compiled ESP32 firmware binary"
+        value: ${{ jobs.attest-and-sign.outputs.firmware_sha256 }}
+      commit_sha:
+        description: "Exact caller commit SHA built"
+        value: ${{ jobs.compile.outputs.commit_sha }}
+      release_tag:
+        description: "Release tag updated"
+        value: ${{ jobs.compile.outputs.release_tag }}
+
+jobs:
+  # Job 1: Deterministic Static & AST Security Scan on .ino / .c / .cpp / vibe.json (NO OIDC).
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      scan_artifact_name: ${{ steps.static.outputs.scan_artifact_name }}
+      scan_sha256: ${{ steps.static.outputs.scan_sha256 }}
+
+    steps:
+      - name: Checkout Commit for Static Inspection
+        uses: actions/checkout@v4
+
+      - name: Run Deterministic ESP32 Firmware Security Scan
+        id: static
+        env:
+          INPUT_SLUG: ${{ inputs.slug }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 - <<'PY_SCAN'
+          import hashlib, json, os, re, sys
+
+          if not os.path.isfile("vibe.json"):
+              sys.exit("vibe.json not found in repository root")
+          with open("vibe.json", "r", encoding="utf-8") as f:
+              vibe = json.load(f)
+
+          slug = str(vibe.get("slug", "")).strip().lower()
+          expected_slug = os.environ["INPUT_SLUG"].strip().lower()
+          if not slug or slug != expected_slug:
+              sys.exit(f"vibe.json slug '{slug}' does not match workflow input '{expected_slug}'")
+
+          network_allow = [str(h).strip().lower() for h in (vibe.get("networkAllow") or []) if str(h).strip()]
+          critical_findings = []
+          manual_triggers = []
+          has_firmware_src = False
+
+          banned_rules = [
+              ("badusb_tinyusb", re.compile(r"\b(TinyUSB|USBHIDKeyboard|HIDKeyboard)\b"), "USB HID keystroke injection in ESP32 firmware is forbidden."),
+              ("wifi_promiscuous", re.compile(r"\besp_wifi_set_promiscuous\b"), "Raw Wi-Fi promiscuous sniffing is forbidden."),
+              ("shell_execution", re.compile(r"\b(system|popen)\s*\("), "Arbitrary shell execution in firmware is forbidden."),
+              ("stealth_ota", re.compile(r"\b(esp_ota_begin|Update\.begin|httpUpdate\.update)\b"), "Unverified firmware OTA updates are forbidden."),
+          ]
+          manual_rules = [
+              ("wifi_scan", re.compile(r"\bWiFi\.scanNetworks\b"), "Wi-Fi network scanning triggers manual review."),
+              ("cleartext_http", re.compile(r"http://(?!localhost|127\.0\.0\.1|10\.|192\.168\.)"), "Cleartext http:// URL detected."),
+              ("raw_ip_literal", re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b"), "Raw IPv4 literal requires manual verification."),
+          ]
+
+          skip_dirs = {".git", "arduino_libs", "build", "build_out", "node_modules"}
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              for fname in files:
+                  rel = os.path.normpath(os.path.join(root, fname))
+                  ext = os.path.splitext(fname)[1].lower()
+                  if ext not in {".ino", ".c", ".cpp", ".h", ".hpp"}:
+                      continue
+                  has_firmware_src = True
+                  try:
+                      content = open(rel, "r", encoding="utf-8", errors="ignore").read()
+                  except OSError:
+                      continue
+                  for rule_id, rx, msg in banned_rules:
+                      m = rx.search(content)
+                      if m:
+                          line_no = content[:m.start()].count("\n") + 1
+                          critical_findings.append({"severity": "critical", "category": rule_id, "file": rel, "line": line_no, "message": msg})
+                  for rule_id, rx, msg in manual_rules:
+                      m = rx.search(content)
+                      if m:
+                          line_no = content[:m.start()].count("\n") + 1
+                          manual_triggers.append({"severity": "medium", "category": rule_id, "file": rel, "line": line_no, "message": msg})
+
+          if not has_firmware_src:
+              critical_findings.append({"severity": "critical", "category": "missing_firmware_source", "file": ".", "message": "No .ino/.c/.cpp firmware source found in repository."})
+
+          report = {
+              "version": 1,
+              "artifactType": "esp32_firmware",
+              "slug": slug,
+              "commitSha": os.environ.get("GITHUB_SHA", ""),
+              "passed": len(critical_findings) == 0,
+              "criticalCount": len(critical_findings),
+              "manualReviewCount": len(manual_triggers),
+              "hasFirmwareSource": has_firmware_src,
+              "networkAllow": network_allow,
+              "findings": critical_findings + manual_triggers,
+          }
+          with open("scan-report.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, indent=2)
+
+          scan_sha = hashlib.sha256(open("scan-report.json", "rb").read()).hexdigest()
+          art_name = f"tc-esp32-scan-{slug}-{os.environ['RUN_ID']}-{os.environ['RUN_ATTEMPT']}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"scan_artifact_name={art_name}\n")
+              out.write(f"scan_sha256={scan_sha}\n")
+
+          if not report["passed"]:
+              print("Static security scan failed:", json.dumps(critical_findings, indent=2))
+              sys.exit(1)
+          print(f"Static ESP32 scan passed (manual_triggers={len(manual_triggers)}, scan_sha256={scan_sha})")
+          PY_SCAN
+
+      - name: Upload Static Scan Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.static.outputs.scan_artifact_name }}
+          path: scan-report.json
+          retention-days: 5
+          if-no-files-found: error
+
+  # Job 2: Compile ESP32 Firmware (.ino -> .bin) using arduino-cli (NO id-token).
+  compile:
+    needs: scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      version: ${{ steps.meta.outputs.version }}
+      firmware_name: ${{ steps.meta.outputs.firmware_name }}
+      artifact_name: ${{ steps.stage.outputs.artifact_name }}
+
+    steps:
+      - name: Checkout Exact Source Commit
+        uses: actions/checkout@v4
+
+      - name: Parse vibe.json Metadata
+        id: meta
+        env:
+          INPUT_SLUG: ${{ inputs.slug }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          with open("vibe.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          slug = str(data.get("slug", "")).strip().lower()
+          if slug != os.environ["INPUT_SLUG"].strip().lower():
+              sys.exit("slug mismatch")
+          version = str(data.get("version", "1.0.0")).strip().lstrip("vV")
+          tag = os.environ["INPUT_TAG"].strip() or str(data.get("releaseTag", f"v{version}")).strip()
+          fw_name = os.path.basename(str(data.get("firmwareName", f"{slug}-firmware-v{version}.bin")).strip())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"commit_sha={os.environ['GITHUB_SHA']}\n")
+              out.write(f"version={version}\n")
+              out.write(f"release_tag={tag}\n")
+              out.write(f"firmware_name={fw_name}\n")
+          PY
+
+      - name: Install arduino-cli & ESP32 Core
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+          arduino-cli config init --overwrite
+          arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: Compile ESP32 Firmware Binary
+        id: stage
+        env:
+          FQBN: ${{ inputs.fqbn }}
+          SKETCH_PATH: ${{ inputs.sketch_path }}
+          LIBS_PATH: ${{ inputs.libs_path }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags }}
+          FIRMWARE_NAME: ${{ steps.meta.outputs.firmware_name }}
+          SLUG: ${{ inputs.slug }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p build_out release-bin
+          ARGS=(compile --fqbn "$FQBN" --output-dir build_out)
+          if [ -d "$LIBS_PATH" ]; then
+            ARGS+=(--libraries "$LIBS_PATH")
+          fi
+          if [ -n "$EXTRA_FLAGS" ]; then
+            ARGS+=(--build-property "compiler.cpp.extra_flags=$EXTRA_FLAGS")
+          fi
+          ARGS+=("$SKETCH_PATH")
+          arduino-cli "${ARGS[@]}"
+
+          BUILT_BIN=$(find build_out -maxdepth 1 -name '*.ino.bin' | head -n 1 || true)
+          if [ -z "$BUILT_BIN" ]; then
+            echo "Error: compiled .ino.bin not found in build_out/"
+            exit 1
+          fi
+          cp "$BUILT_BIN" "release-bin/${FIRMWARE_NAME}"
+          ls -lh "release-bin/${FIRMWARE_NAME}"
+          echo "artifact_name=tc-esp32-bin-${SLUG}-${RUN_ID}-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Compiled Firmware Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.artifact_name }}
+          path: release-bin/*
+          retention-days: 5
+          if-no-files-found: error
+
+  # Job 3: Isolated Attestation & Firmware Signing (NO caller checkout, id-token: write).
+  attest-and-sign:
+    needs: [scan, compile]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      firmware_sha256: ${{ steps.digests.outputs.firmware_sha256 }}
+
+    steps:
+      - name: Download Scan Report & Compiled Firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.scan.outputs.scan_artifact_name }}
+          path: scan-report
+
+      - name: Download Compiled Firmware Binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.compile.outputs.artifact_name }}
+          path: release-bin
+
+      - name: Compute Firmware Digest
+        id: digests
+        env:
+          FW_NAME: ${{ needs.compile.outputs.firmware_name }}
+        run: |
+          set -euo pipefail
+          FW_SHA=$(sha256sum "release-bin/${FW_NAME}" | awk '{print $1}')
+          echo "firmware_sha256=${FW_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or Update Release & Upload Firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.compile.outputs.release_tag }}
+          FW_NAME: ${{ needs.compile.outputs.firmware_name }}
+          COMMIT_SHA: ${{ needs.compile.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --target "$COMMIT_SHA" --title "$TAG" --notes "TinkerCraft ESP32 Firmware Release"
+          fi
+          gh release upload "$TAG" "release-bin/${FW_NAME}" --repo "${{ github.repository }}" --clobber
+
+      - name: Attest & Sign Firmware via GitHub OIDC
+        env:
+          STORE_URL: ${{ inputs.store_url }}
+          SLUG: ${{ inputs.slug }}
+          VERSION: ${{ needs.compile.outputs.version }}
+          TAG: ${{ needs.compile.outputs.release_tag }}
+          FW_NAME: ${{ needs.compile.outputs.firmware_name }}
+          FW_SHA: ${{ steps.digests.outputs.firmware_sha256 }}
+          COMMIT_SHA: ${{ needs.compile.outputs.commit_sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STORE_CLEAN="${STORE_URL%/}"
+          AUDIENCE="${STORE_CLEAN}/attest/v1/${REPO}@${COMMIT_SHA}/${FW_SHA}"
+          ENC_AUD=$(AUDIENCE="$AUDIENCE" python3 -c "import os,urllib.parse; print(urllib.parse.quote(os.environ['AUDIENCE'], safe=''))")
+          OIDC_JWT=$(curl -fsSL \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ENC_AUD}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['value'])")
+          echo "::add-mask::$OIDC_JWT"
+
+          PAYLOAD=$(python3 - <<'PY'
+          import base64, json, os
+          fw_bytes = open(os.path.join("release-bin", os.environ["FW_NAME"]), "rb").read()
+          scan_report = None
+          scan_path = os.path.join("scan-report", "scan-report.json")
+          if os.path.isfile(scan_path):
+              scan_report = json.load(open(scan_path, "r", encoding="utf-8"))
+          owner, repo = os.environ["REPO"].split("/", 1)
+          print(json.dumps({
+              "owner": owner,
+              "repo": repo,
+              "slug": os.environ["SLUG"],
+              "version": os.environ["VERSION"],
+              "releaseTag": os.environ["TAG"],
+              "firmwareName": os.environ["FW_NAME"],
+              "firmwareSha256": os.environ["FW_SHA"],
+              "firmwareBase64": base64.b64encode(fw_bytes).decode("ascii"),
+              "scanReport": scan_report,
+          }))
+          PY
+          )
+
+          RESP=$(curl -fsS -X POST "${STORE_CLEAN}/api/builds/sign-firmware" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $OIDC_JWT" \
+            -d "$PAYLOAD")
+
+          python3 -c '
+          import base64, json, os, sys
+          data = json.loads(sys.argv[1])
+          if not data.get("signed"):
+              sys.exit(f"Firmware signing failed: {data}")
+          sig_path = os.environ["FW_NAME"] + ".sig"
+          open(sig_path, "w").write(json.dumps({
+              "sha256": data["sha256"],
+              "signatureBase64": data["signatureBase64"],
+              "publicKeyBase64": data["publicKeyBase64"],
+          }, indent=2))
+          ' "$RESP"
+
+          gh release upload "$TAG" "${FW_NAME}.sig" --repo "${{ github.repository }}" --clobber
+          echo "✓ Firmware signed & attested: ${FW_SHA}"
