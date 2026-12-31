@@ -34,6 +34,11 @@ on:
         required: false
         type: string
         default: "https://tinkercraft.xyz"
+      react_native_architectures:
+        description: Comma-separated ABIs to compile (arm64-v8a skips 3 extra C++ builds for ~4x faster CI)
+        required: false
+        type: string
+        default: "arm64-v8a"
     outputs:
       apk_sha256:
         value: ${{ jobs.attest.outputs.apk_sha256 }}
@@ -106,7 +111,7 @@ jobs:
 
       - name: Build Unsigned Android Release APK
         working-directory: android
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=${{ inputs.react_native_architectures }}
 
       - name: Stage Artifacts & Scan Summary
         run: |
