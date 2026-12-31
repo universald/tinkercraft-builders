@@ -166,12 +166,13 @@ jobs:
       - name: Upload Attested Staging Assets to Private Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "${{ inputs.release_tag }}" >/dev/null 2>&1 \
-            || gh release create "${{ inputs.release_tag }}" --title "${{ inputs.release_tag }}" --notes "Option B attested Expo build"
+          gh release view "${{ inputs.release_tag }}" --repo "$GH_REPO" >/dev/null 2>&1 \
+            || gh release create "${{ inputs.release_tag }}" --repo "$GH_REPO" --target "${{ needs.compile.outputs.commit_sha }}" --title "${{ inputs.release_tag }}" --notes "Option B attested Expo build"
           ASSETS="staged/${{ needs.compile.outputs.unsigned_name }} staged/scan-report.json"
           if [ -f staged/ios-dist.zip ]; then ASSETS="$ASSETS staged/ios-dist.zip"; fi
-          gh release upload "${{ inputs.release_tag }}" $ASSETS --clobber
+          gh release upload "${{ inputs.release_tag }}" $ASSETS --repo "$GH_REPO" --clobber
 
       - name: Request OIDC Build Proof & Sign via TinkerCraft
         id: sign
