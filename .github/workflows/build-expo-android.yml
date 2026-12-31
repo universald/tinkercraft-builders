@@ -103,6 +103,43 @@ jobs:
           print(f"Created {out} ({size} bytes)")
           PY
 
+      - name: Check Icon Asset Parity (Read-Only)
+        run: |
+          python3 - << 'PY'
+          import hashlib, json, os, sys
+          PLACEHOLDERS = {
+              "9e3d0315a33c6799de601dd34cd8bf8cc3a8d16f3bf75592baec2ceb7240b391",
+              "fb139c2dee362ebf2070e23b96da6fc0d43f8492de38b8af1fd7223e19b5861d",
+              "6371fc2c12e33ad2215a86c281db3d682a81bebe7c957a842c13b8bf00cceb83",
+              "119462bb78eb240a65c869fc067ee599639b3cb5a41953f25c07b17d2a8c7e0f",
+          }
+          def sha(p):
+              with open(p, "rb") as f:
+                  return hashlib.sha256(f.read()).hexdigest()
+          def resolve(raw):
+              if not raw or not isinstance(raw, str):
+                  return None
+              s = raw.strip()
+              if s.startswith("./"):
+                  s = s[2:]
+              return s if os.path.isfile(s) else None
+          cfg = json.load(open("app.json", encoding="utf-8")).get("expo", {})
+          master = resolve(cfg.get("icon")) or resolve((cfg.get("ios") or {}).get("icon"))
+          master_is_custom = bool(master and sha(master) not in PLACEHOLDERS)
+          adaptive = ((cfg.get("android") or {}).get("adaptiveIcon")) or {}
+          bad = []
+          if master_is_custom and adaptive:
+              for key in ("foregroundImage", "backgroundImage", "monochromeImage"):
+                  p = resolve(adaptive.get(key))
+                  if p and sha(p) in PLACEHOLDERS:
+                      bad.append(f"android.adaptiveIcon.{key} ({p}) is still a default Expo placeholder")
+              if not resolve(adaptive.get("foregroundImage")):
+                  bad.append("android.adaptiveIcon.foregroundImage is missing")
+          if bad:
+              sys.exit("Icon parity check failed (run import_expo.py or expo_assets.py --fix locally):\n  - " + "\n  - ".join(bad))
+          print("Icon asset parity check passed.")
+          PY
+
       - name: Prebuild Android (CNG)
         run: npx expo prebuild --platform android --non-interactive --no-install
 
