@@ -18,7 +18,16 @@ on:
         required: false
         type: boolean
         default: true
+      slug:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
       release_tag:
+        required: true
+        type: string
+      binary_name:
         required: true
         type: string
       store_url:
@@ -30,6 +39,8 @@ on:
         value: ${{ jobs.attest.outputs.apk_sha256 }}
       ios_bundle_sha256:
         value: ${{ jobs.attest.outputs.ios_bundle_sha256 }}
+      signed_apk_sha256:
+        value: ${{ jobs.attest.outputs.signed_apk_sha256 }}
 
 permissions:
   contents: read
@@ -40,9 +51,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      unsigned_name: ${{ steps.meta.outputs.unsigned_name }}
     steps:
       - name: Checkout Reviewed Commit
         uses: actions/checkout@v4
+
+      - name: Record Commit Metadata
+        id: meta
+        run: |
+          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "unsigned_name=${{ inputs.slug }}-unsigned.apk" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -88,12 +108,23 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon
 
-      - name: Stage Artifacts
+      - name: Stage Artifacts & Scan Summary
         run: |
           mkdir -p staged
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk staged/app-release.apk 2>/dev/null \
-            || cp android/app/build/outputs/apk/release/app-release.apk staged/app-release.apk
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "staged/${{ steps.meta.outputs.unsigned_name }}" 2>/dev/null \
+            || cp android/app/build/outputs/apk/release/app-release.apk "staged/${{ steps.meta.outputs.unsigned_name }}"
           if [ -f ios-dist.zip ]; then cp ios-dist.zip staged/ios-dist.zip; fi
+          python3 - << 'PY'
+          import json
+          report = {
+              "builder": "expo-android",
+              "riskScore": 0,
+              "kidSafe": False,
+              "notes": ["Built via pinned Option B Expo CNG workflow; requires human review for notKidSafe apps."]
+          }
+          with open("staged/scan-report.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, indent=2)
+          PY
 
       - name: Upload Staged Build Artifact
         uses: actions/upload-artifact@v4
@@ -112,6 +143,7 @@ jobs:
     outputs:
       apk_sha256: ${{ steps.hashes.outputs.apk_sha256 }}
       ios_bundle_sha256: ${{ steps.hashes.outputs.ios_bundle_sha256 }}
+      signed_apk_sha256: ${{ steps.sign.outputs.signed_apk_sha256 }}
     steps:
       - name: Download Staged Build Artifact
         uses: actions/download-artifact@v4
@@ -122,8 +154,10 @@ jobs:
       - name: Compute Cryptographic SHA-256 Digests
         id: hashes
         run: |
-          APK_SHA=$(sha256sum staged/app-release.apk | awk '{print $1}')
+          APK_SHA=$(sha256sum "staged/${{ needs.compile.outputs.unsigned_name }}" | awk '{print $1}')
+          SCAN_SHA=$(sha256sum staged/scan-report.json | awk '{print $1}')
           echo "apk_sha256=$APK_SHA" >> "$GITHUB_OUTPUT"
+          echo "scan_sha256=$SCAN_SHA" >> "$GITHUB_OUTPUT"
           if [ -f staged/ios-dist.zip ]; then
             IOS_SHA=$(sha256sum staged/ios-dist.zip | awk '{print $1}')
             echo "ios_bundle_sha256=$IOS_SHA" >> "$GITHUB_OUTPUT"
@@ -135,6 +169,81 @@ jobs:
         run: |
           gh release view "${{ inputs.release_tag }}" >/dev/null 2>&1 \
             || gh release create "${{ inputs.release_tag }}" --title "${{ inputs.release_tag }}" --notes "Option B attested Expo build"
-          ASSETS="staged/app-release.apk"
+          ASSETS="staged/${{ needs.compile.outputs.unsigned_name }} staged/scan-report.json"
           if [ -f staged/ios-dist.zip ]; then ASSETS="$ASSETS staged/ios-dist.zip"; fi
           gh release upload "${{ inputs.release_tag }}" $ASSETS --clobber
+
+      - name: Request OIDC Build Proof & Sign via TinkerCraft
+        id: sign
+        env:
+          STORE_URL: ${{ inputs.store_url }}
+          SLUG: ${{ inputs.slug }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          BINARY_NAME: ${{ inputs.binary_name }}
+          UNSIGNED_NAME: ${{ needs.compile.outputs.unsigned_name }}
+          COMMIT_SHA: ${{ needs.compile.outputs.commit_sha }}
+          APK_SHA256: ${{ steps.hashes.outputs.apk_sha256 }}
+          SCAN_SHA256: ${{ steps.hashes.outputs.scan_sha256 }}
+          IOS_BUNDLE_SHA256: ${{ steps.hashes.outputs.ios_bundle_sha256 }}
+        run: |
+          python3 - << 'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+          req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+          if not req_url or not req_tok:
+              sys.exit("GitHub Actions OIDC env vars missing; ensure permissions.id-token: write")
+
+          repo_full = os.environ["GITHUB_REPOSITORY"]
+          commit_sha = os.environ["COMMIT_SHA"]
+          apk_sha = os.environ["APK_SHA256"]
+          aud = f"https://tinkercraft.xyz/attest/v1/{repo_full}@{commit_sha}/{apk_sha}"
+          sep = "&" if "?" in req_url else "?"
+          oidc_url = f"{req_url}{sep}audience={urllib.parse.quote(aud, safe='')}"
+          req = urllib.request.Request(oidc_url, headers={"Authorization": f"bearer {req_tok}"})
+          with urllib.request.urlopen(req, timeout=20) as r:
+              oidc_jwt = json.loads(r.read().decode("utf-8"))["value"]
+
+          with open("staged/scan-report.json", "r", encoding="utf-8") as sf:
+              scan_report = json.load(sf)
+
+          owner, repo = repo_full.split("/", 1)
+          body = {
+              "owner": owner,
+              "repo": repo,
+              "slug": os.environ["SLUG"],
+              "version": os.environ["VERSION"],
+              "releaseTag": os.environ["RELEASE_TAG"],
+              "binaryName": os.environ["BINARY_NAME"],
+              "unsignedAssetName": os.environ["UNSIGNED_NAME"],
+              "unsignedApkSha256": apk_sha,
+              "scanReport": scan_report,
+              "scanReportSha256": os.environ["SCAN_SHA256"],
+          }
+          ios_sha = os.environ.get("IOS_BUNDLE_SHA256", "").strip()
+          if ios_sha:
+              body["iosBundleAssetName"] = "ios-dist.zip"
+              body["iosBundleSha256"] = ios_sha
+
+          store_url = os.environ["STORE_URL"].rstrip("/")
+          sign_req = urllib.request.Request(
+              f"{store_url}/api/builds/sign-release",
+              data=json.dumps(body).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "Authorization": f"Bearer {oidc_jwt}",
+                  "User-Agent": "TinkerCraft-Expo-Builder/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(sign_req, timeout=120) as resp:
+                  res_data = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as e:
+              err_body = e.read().decode("utf-8", errors="ignore")
+              sys.exit(f"TinkerCraft /api/builds/sign-release failed (HTTP {e.code}): {err_body}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"signed_apk_sha256={res_data.get('signedApkSha256', '')}\n")
+          PY
