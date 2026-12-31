@@ -106,6 +106,31 @@ jobs:
       - name: Prebuild Android (CNG)
         run: npx expo prebuild --platform android --non-interactive --no-install
 
+      - name: Strip Dev-Only High-Risk Permissions
+        run: |
+          python3 - << 'PY'
+          import pathlib, re
+          p = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          # Expo's default template injects SYSTEM_ALERT_WINDOW for the dev overlay menu;
+          # strip it cleanly so release builds satisfy TinkerCraft's strict APK security scan.
+          txt = re.sub(
+              r'\s*<uses-permission\s+android:name="android\.permission\.SYSTEM_ALERT_WINDOW"[^/]*/>',
+              '',
+              txt,
+          )
+          if 'xmlns:tools=' not in txt:
+              txt = txt.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
+          if 'SYSTEM_ALERT_WINDOW' not in txt:
+              txt = txt.replace(
+                  '<application',
+                  '    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove" />\n    <application',
+                  1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          print("Stripped SYSTEM_ALERT_WINDOW from AndroidManifest.xml")
+          PY
+
       - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v4
 
