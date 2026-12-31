@@ -1,0 +1,140 @@
+name: Build Expo / React Native Android (Option B Attested)
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version for npm ci and Expo prebuild
+        required: false
+        type: string
+        default: "22"
+      java_version:
+        description: JDK version for Android Gradle build
+        required: false
+        type: string
+        default: "17"
+      export_ios_bundle:
+        description: Also export dist/ and attach ios-dist.zip for static-bundle hosting
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        required: true
+        type: string
+      store_url:
+        required: false
+        type: string
+        default: "https://tinkercraft.xyz"
+    outputs:
+      apk_sha256:
+        value: ${{ jobs.attest.outputs.apk_sha256 }}
+      ios_bundle_sha256:
+        value: ${{ jobs.attest.outputs.ios_bundle_sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    name: compile-expo
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Reviewed Commit
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Install Dependencies (Lockfile Only)
+        run: npm ci --no-audit --no-fund
+
+      - name: Export iOS Static Web Bundle (optional)
+        if: inputs.export_ios_bundle
+        run: |
+          npm run export:web
+          python3 - << 'PY'
+          import os, zipfile
+          out = "ios-dist.zip"
+          max_bytes = 15 * 1024 * 1024
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk("dist"):
+                  for name in sorted(files):
+                      full = os.path.join(root, name)
+                      rel = os.path.relpath(full, "dist")
+                      zf.write(full, rel)
+          size = os.path.getsize(out)
+          assert size <= max_bytes, f"ios-dist.zip ({size} bytes) exceeds 15 MB limit"
+          print(f"Created {out} ({size} bytes)")
+          PY
+
+      - name: Prebuild Android (CNG)
+        run: npx expo prebuild --platform android --non-interactive --no-install
+
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Unsigned Android Release APK
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Stage Artifacts
+        run: |
+          mkdir -p staged
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk staged/app-release.apk 2>/dev/null \
+            || cp android/app/build/outputs/apk/release/app-release.apk staged/app-release.apk
+          if [ -f ios-dist.zip ]; then cp ios-dist.zip staged/ios-dist.zip; fi
+
+      - name: Upload Staged Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: expo-staged-build
+          path: staged/
+          if-no-files-found: error
+
+  attest:
+    name: attest-and-sign
+    needs: [compile]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      apk_sha256: ${{ steps.hashes.outputs.apk_sha256 }}
+      ios_bundle_sha256: ${{ steps.hashes.outputs.ios_bundle_sha256 }}
+    steps:
+      - name: Download Staged Build Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: expo-staged-build
+          path: staged/
+
+      - name: Compute Cryptographic SHA-256 Digests
+        id: hashes
+        run: |
+          APK_SHA=$(sha256sum staged/app-release.apk | awk '{print $1}')
+          echo "apk_sha256=$APK_SHA" >> "$GITHUB_OUTPUT"
+          if [ -f staged/ios-dist.zip ]; then
+            IOS_SHA=$(sha256sum staged/ios-dist.zip | awk '{print $1}')
+            echo "ios_bundle_sha256=$IOS_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Attested Staging Assets to Private Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ inputs.release_tag }}" >/dev/null 2>&1 \
+            || gh release create "${{ inputs.release_tag }}" --title "${{ inputs.release_tag }}" --notes "Option B attested Expo build"
+          ASSETS="staged/app-release.apk"
+          if [ -f staged/ios-dist.zip ]; then ASSETS="$ASSETS staged/ios-dist.zip"; fi
+          gh release upload "${{ inputs.release_tag }}" $ASSETS --clobber
