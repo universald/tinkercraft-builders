@@ -209,6 +209,13 @@ jobs:
                                       add_critical(cat, rel, msg, idx)
                           for cat, rx, msg in manual_android_re:
                               if rx.search(line):
+                                  # Exempt only the official TcKit.kt image-decoding helper (exact line match).
+                                  if (
+                                      cat == "base64_decode"
+                                      and os.path.basename(rel) == "TcKit.kt"
+                                      and stripped == "runCatching { tcDecodeImage(Base64.decode(b64.substringAfter(','), Base64.DEFAULT)) }.getOrNull()"
+                                  ):
+                                      continue
                                   add_manual(cat, rel, msg, idx)
                       if is_esp32:
                           for cat, rx, msg in esp32_critical_re:
